@@ -13,6 +13,8 @@
 
 import { resolve } from "node:path";
 import type {
+  AliasStateAccessor,
+  AliasWorkItemInfo,
   AutomationAction,
   AutomationAuditEntry,
   AutomationConfig,
@@ -39,6 +41,10 @@ interface RegisteredModule {
   enabled: boolean;
 }
 
+export interface ActionExecutor {
+  byeAndUntrack(workItemId: string, sessionIds: string[]): Promise<void>;
+}
+
 export class AutomationDispatcher {
   private modules = new Map<string, RegisteredModule>();
   private preset: AutomationPreset = "supervised";
@@ -51,6 +57,9 @@ export class AutomationDispatcher {
   private eventBus: EventBus;
   private getWorkItemOverrides: (workItemId: string) => string | undefined;
   private resolveWorkItemId: (prNumber: number) => string | undefined;
+  private getWorkItem: (workItemId: string) => AliasWorkItemInfo | null;
+  private getWorkItemState: (workItemId: string) => Record<string, unknown>;
+  private actionExecutor: ActionExecutor | null;
   private executeModule: (module: RegisteredModule, event: MonitorEvent) => Promise<AutomationAction>;
 
   constructor(opts: {
@@ -58,12 +67,18 @@ export class AutomationDispatcher {
     repoRoot: string;
     getWorkItemOverrides?: (workItemId: string) => string | undefined;
     resolveWorkItemId?: (prNumber: number) => string | undefined;
+    getWorkItem?: (workItemId: string) => AliasWorkItemInfo | null;
+    getWorkItemState?: (workItemId: string) => Record<string, unknown>;
+    actionExecutor?: ActionExecutor;
     executeModule?: (module: RegisteredModule, event: MonitorEvent) => Promise<AutomationAction>;
   }) {
     this.eventBus = opts.eventBus;
     this.repoRoot = opts.repoRoot;
     this.getWorkItemOverrides = opts.getWorkItemOverrides ?? (() => undefined);
     this.resolveWorkItemId = opts.resolveWorkItemId ?? (() => undefined);
+    this.getWorkItem = opts.getWorkItem ?? (() => null);
+    this.getWorkItemState = opts.getWorkItemState ?? (() => ({}));
+    this.actionExecutor = opts.actionExecutor ?? null;
     this.executeModule = opts.executeModule ?? this.defaultExecuteModule.bind(this);
   }
 
@@ -150,6 +165,10 @@ export class AutomationDispatcher {
         } else {
           outcome = "fired";
         }
+
+        if (outcome === "fired" && action.action !== "none") {
+          await this.executeActionSideEffects(action, workItemId, mod.name);
+        }
       } catch (err) {
         outcome = "errored";
         error = err instanceof Error ? err.message : String(err);
@@ -163,6 +182,7 @@ export class AutomationDispatcher {
         error,
         durationMs,
         ...(action.action === "escalate" && { reason: action.reason }),
+        ...(action.action === "bye-and-untrack" && { sessionIds: action.sessionIds }),
       });
     }
   }
@@ -268,6 +288,51 @@ export class AutomationDispatcher {
     return this.preset;
   }
 
+  private async executeActionSideEffects(
+    action: AutomationAction,
+    workItemId: string | undefined,
+    moduleName: string,
+  ): Promise<void> {
+    if (!this.actionExecutor) return;
+
+    switch (action.action) {
+      case "bye-and-untrack": {
+        if (!workItemId) {
+          console.warn(`[automation:${moduleName}] bye-and-untrack requires a work item, but none resolved`);
+          return;
+        }
+        await this.actionExecutor.byeAndUntrack(workItemId, action.sessionIds);
+        break;
+      }
+    }
+  }
+
+  private buildStateAccessor(workItemId: string | undefined): AliasStateAccessor {
+    if (!workItemId) {
+      return {
+        get: async () => undefined,
+        set: async () => {
+          throw new Error("state.set not available: no work item resolved");
+        },
+        delete: async () => {
+          throw new Error("state.delete not available: no work item resolved");
+        },
+        all: async () => ({}),
+      };
+    }
+    const snapshot = this.getWorkItemState(workItemId);
+    return {
+      get: async <T = unknown>(key: string) => snapshot[key] as T | undefined,
+      set: async () => {
+        throw new Error("state.set is read-only in automation context");
+      },
+      delete: async () => {
+        throw new Error("state.delete is read-only in automation context");
+      },
+      all: async () => ({ ...snapshot }),
+    };
+  }
+
   private async defaultExecuteModule(mod: RegisteredModule, event: MonitorEvent): Promise<AutomationAction> {
     const absPath = resolve(this.repoRoot, mod.resolvedPath);
     let exported: Record<string, unknown>;
@@ -284,20 +349,19 @@ export class AutomationDispatcher {
       throw new Error(`module "${mod.name}" has no default export with an fn() handler`);
     }
 
+    const workItemId = this.resolveWorkItemIdFromEvent(event);
+    const workItem = workItemId ? this.getWorkItem(workItemId) : null;
+
     const ctx: AutomationContext = {
       mcp: new Proxy({} as AutomationContext["mcp"], {
         get: (_, prop) => {
           throw new Error(`mcp.${String(prop)} is not available in automation context`);
         },
       }),
-      state: new Proxy({} as AutomationContext["state"], {
-        get: (_, prop) => {
-          throw new Error(`state.${String(prop)} is not available in automation context`);
-        },
-      }),
+      state: this.buildStateAccessor(workItemId),
       repoRoot: this.repoRoot,
       signal: AbortSignal.timeout(MODULE_TIMEOUT_MS),
-      workItem: null,
+      workItem,
       logger: {
         info: (msg: string) => console.log(`[automation:${mod.name}] ${msg}`),
         warn: (msg: string) => console.warn(`[automation:${mod.name}] ${msg}`),
